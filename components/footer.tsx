@@ -45,6 +45,11 @@ export function Footer() {
             </h3>
             <ul className="space-y-2.5 text-sm">
               <li>
+                <Link href="/advent-with-friends" className="text-zinc-500 hover:text-primary transition-colors">
+                  Advent With Friends
+                </Link>
+              </li>
+              <li>
                 <Link href="/rss.xml" className="text-zinc-500 hover:text-primary transition-colors">
                   RSS Feed
                 </Link>

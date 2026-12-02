@@ -62,3 +62,27 @@ CREATE TABLE IF NOT EXISTS clicks (
 );
 
 CREATE INDEX idx_clicks_tool ON clicks(tool_slug);
+
+-- Advent With Friends 日历表
+CREATE TABLE IF NOT EXISTS advent_calendars (
+    id TEXT PRIMARY KEY,
+    owner_key TEXT NOT NULL,
+    owner_name TEXT NOT NULL,
+    theme TEXT DEFAULT 'cozy',
+    prompt TEXT DEFAULT '',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Advent With Friends 24扇门留言表
+CREATE TABLE IF NOT EXISTS advent_doors (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    calendar_id TEXT NOT NULL,
+    day INTEGER NOT NULL,
+    author_name TEXT NOT NULL,
+    message TEXT NOT NULL,
+    emoji TEXT DEFAULT '🎁',
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(calendar_id, day)
+);
+
+CREATE INDEX IF NOT EXISTS idx_advent_doors_calendar ON advent_doors(calendar_id);

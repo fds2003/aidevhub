@@ -57,6 +57,11 @@ export default {
                 return handleIndexNow(request, env, corsHeaders);
             }
 
+            // Advent With Friends API
+            if (path.startsWith('/api/advent')) {
+                return handleAdvent(request, env, url, corsHeaders);
+            }
+
             // R2 Assets
             if (path.startsWith('/assets/')) {
                 return handleAssets(request, env, url);
@@ -297,4 +302,158 @@ async function handleRSS(env: Env, corsHeaders: Record<string, string>) {
             'Cache-Control': 'public, max-age=3600',
         }
     });
+}
+
+// --- Advent With Friends Helpers & Handler ---
+
+function jsonResponse(data: unknown, status: number, corsHeaders: Record<string, string>) {
+    return new Response(JSON.stringify(data), {
+        status,
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+    });
+}
+
+function randomToken(length: number): string {
+    const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
+    const bytes = new Uint8Array(length);
+    crypto.getRandomValues(bytes);
+    let out = '';
+    for (let i = 0; i < length; i++) {
+        out += chars[bytes[i] % chars.length];
+    }
+    return out;
+}
+
+function getUnlockedMaxDay(tzOffsetParam: string | null): number {
+    const parsed = tzOffsetParam ? Number(tzOffsetParam) : 0;
+    const offsetMins = Number.isFinite(parsed) ? Math.max(-720, Math.min(840, Math.trunc(parsed))) : 0;
+    const localNow = new Date(Date.now() - offsetMins * 60_000);
+    const month = localNow.getUTCMonth(); // 0-indexed: 11 is December
+    if (month === 11) {
+        return Math.min(24, localNow.getUTCDate());
+    }
+    return localNow.getUTCFullYear() > 2026 ? 24 : 0;
+}
+
+async function handleAdvent(request: Request, env: Env, url: URL, corsHeaders: Record<string, string>) {
+    const path = url.pathname;
+
+    // 1. Create calendar: POST /api/advent
+    if (path === '/api/advent' && request.method === 'POST') {
+        const body = await request.json().catch(() => null) as Record<string, unknown> | null;
+        const ownerName = typeof body?.owner_name === 'string' ? body.owner_name.trim().slice(0, 40) : '';
+        if (!ownerName) {
+            return jsonResponse({ error: 'Please enter your name.' }, 400, corsHeaders);
+        }
+
+        const rawTheme = typeof body?.theme === 'string' ? body.theme : 'cozy';
+        const theme = ['cozy', 'cyber', 'frost'].includes(rawTheme) ? rawTheme : 'cozy';
+        const prompt = typeof body?.prompt === 'string' ? body.prompt.trim().slice(0, 120) : '';
+
+        const id = randomToken(8);
+        const ownerKey = randomToken(16);
+
+        await env.DB.prepare(
+            'INSERT INTO advent_calendars (id, owner_key, owner_name, theme, prompt) VALUES (?, ?, ?, ?, ?)'
+        ).bind(id, ownerKey, ownerName, theme, prompt).run();
+
+        return jsonResponse({ id, owner_key: ownerKey, owner_name: ownerName, theme, prompt }, 201, corsHeaders);
+    }
+
+    // 2. Fill a door: POST /api/advent/fill
+    if (path === '/api/advent/fill' && request.method === 'POST') {
+        const body = await request.json().catch(() => null) as Record<string, unknown> | null;
+        const calendarId = typeof body?.calendar_id === 'string' ? body.calendar_id.trim() : '';
+        const day = Number(body?.day);
+        const authorName = typeof body?.author_name === 'string' ? body.author_name.trim().slice(0, 40) : '';
+        const message = typeof body?.message === 'string' ? body.message.trim().slice(0, 500) : '';
+        const emoji = typeof body?.emoji === 'string' && body.emoji.trim() ? body.emoji.trim().slice(0, 8) : '🎁';
+
+        if (!calendarId || !Number.isInteger(day) || day < 1 || day > 24 || !authorName || !message) {
+            return jsonResponse({ error: 'Missing required fields or invalid day (1-24).' }, 400, corsHeaders);
+        }
+
+        const cal = await env.DB.prepare('SELECT id FROM advent_calendars WHERE id = ?').bind(calendarId).first();
+        if (!cal) {
+            return jsonResponse({ error: 'Calendar not found.' }, 404, corsHeaders);
+        }
+
+        try {
+            await env.DB.prepare(
+                'INSERT INTO advent_doors (calendar_id, day, author_name, message, emoji) VALUES (?, ?, ?, ?, ?)'
+            ).bind(calendarId, day, authorName, message, emoji).run();
+        } catch (err: any) {
+            if (String(err?.message || err).includes('UNIQUE')) {
+                return jsonResponse({ error: 'This door is already filled. Pick another one!' }, 409, corsHeaders);
+            }
+            throw err;
+        }
+
+        return jsonResponse({ success: true, day }, 201, corsHeaders);
+    }
+
+    // 3. Get calendar state: GET /api/advent?c=<id>[&key=<owner_key>][&tz=<offset_mins>]
+    if (path === '/api/advent' && request.method === 'GET') {
+        const id = url.searchParams.get('c')?.trim() || '';
+        const key = url.searchParams.get('key')?.trim() || '';
+        if (!id) {
+            return jsonResponse({ error: 'Missing calendar id.' }, 400, corsHeaders);
+        }
+
+        const cal = await env.DB.prepare(
+            'SELECT id, owner_key, owner_name, theme, prompt, created_at FROM advent_calendars WHERE id = ?'
+        ).bind(id).first<any>();
+
+        if (!cal) {
+            return jsonResponse({ error: 'Calendar not found.' }, 404, corsHeaders);
+        }
+
+        const isOwner = Boolean(key && key === cal.owner_key);
+        const unlockedMaxDay = getUnlockedMaxDay(url.searchParams.get('tz'));
+
+        const doorsResult = await env.DB.prepare(
+            'SELECT day, author_name, message, emoji, created_at FROM advent_doors WHERE calendar_id = ? ORDER BY day ASC'
+        ).bind(id).all<any>();
+        const rows = doorsResult.results || [];
+
+        const publicCalendar = {
+            id: cal.id,
+            owner_name: cal.owner_name,
+            theme: cal.theme,
+            prompt: cal.prompt,
+            created_at: cal.created_at,
+        };
+
+        if (!isOwner) {
+            return jsonResponse({
+                calendar: publicCalendar,
+                is_owner: false,
+                unlocked_max_day: unlockedMaxDay,
+                filled_days: rows.map((r: any) => r.day),
+            }, 200, corsHeaders);
+        }
+
+        const doors = rows.map((r: any) => {
+            const unlocked = r.day <= unlockedMaxDay;
+            return {
+                day: r.day,
+                filled: true,
+                unlocked,
+                emoji: r.emoji,
+                author_name: unlocked ? r.author_name : null,
+                message: unlocked ? r.message : null,
+                created_at: r.created_at,
+            };
+        });
+
+        return jsonResponse({
+            calendar: publicCalendar,
+            is_owner: true,
+            unlocked_max_day: unlockedMaxDay,
+            filled_days: rows.map((r: any) => r.day),
+            doors,
+        }, 200, corsHeaders);
+    }
+
+    return jsonResponse({ error: 'Method or route not allowed' }, 405, corsHeaders);
 }
